@@ -1644,3 +1644,75 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
     ['<uid-42@primary>', '<uid-42@primary>', '<shared-sec@example.com>', '<overlap@example.com>', '<unrelated@example.com>'],
   );
 });
+
+test('Microsoft cron sync reconciles migrated primary copy so subsequent inbox removals do not resurface legacy mail', async () => {
+  const ctx = createMemoryDurableContext();
+  let removedStep = false;
+  const msFetch = (async (input: string | URL | Request) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.hostname === 'login.microsoftonline.com') {
+      return new Response(JSON.stringify({ access_token: 'ms-acc-mig', refresh_token: 'ms-ref-mig' }));
+    }
+    if (u.hostname === 'graph.microsoft.com' && u.pathname.endsWith('/delta')) {
+      return new Response(
+        JSON.stringify({
+          value: removedStep
+            ? [{ id: 'ms-mig-1', '@removed': { reason: 'deleted' } }]
+            : [
+                {
+                  id: 'ms-mig-1',
+                  conversationId: 'cv-mig-1',
+                  from: { emailAddress: { address: 'peer@example.org' } },
+                  subject: 'Migrated Message',
+                  bodyPreview: 'Body',
+                },
+              ],
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=step2',
+        }),
+      );
+    }
+    if (u.hostname === 'graph.microsoft.com' && u.pathname.endsWith('/calendarView')) {
+      return new Response(JSON.stringify({ value: [] }));
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const spire = new AssistwenSpire(ctx, { MICROSOFT_REFRESH_TOKEN: 'ms-ref-mig' }, undefined, msFetch);
+  const env = makeEnv(spire);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const legacyPayload = JSON.stringify({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'microsoft',
+    messages: [
+      { messageId: 'ms-mig-1', fromAddr: 'peer@example.org', subject: 'Migrated Message', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+    ],
+  });
+  await worker.fetch(
+    new Request('https://spire.example.com/link/sync', {
+      method: 'POST',
+      headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': await signLinkPayload(env.LINK_HMAC_SECRET, ts, legacyPayload) },
+      body: legacyPayload,
+    }),
+    env,
+  );
+
+  spire.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'provider_sync_config',
+    JSON.stringify({ provider: 'microsoft', accountId: 'ms-1', address: 'owner@example.com', clientId: 'ms-cid', maxMessages: 5 }),
+  );
+  // Step 1: cron sync under new accountId ms-1 while ms-mig-1 is active -> reconciles legacy 'primary' copy.
+  await spire.fetch(new Request('https://spire.internal/internal/cron-sync', { method: 'POST' }));
+  // Step 2: Microsoft inbox delta removes ms-mig-1 -> neither ms-1 nor 'primary' resurfaces in hand.
+  removedStep = true;
+  await spire.fetch(new Request('https://spire.internal/internal/cron-sync', { method: 'POST' }));
+
+  const handRes = await worker.fetch(
+    new Request('https://spire.example.com/api/hand', { headers: { authorization: `Bearer ${env.MCP_BEARER_TOKEN}` } }),
+    env,
+  );
+  assert.equal(handRes.status, 200);
+  const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
+  assert.deepEqual(hand, []);
+});

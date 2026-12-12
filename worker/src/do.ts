@@ -449,9 +449,10 @@ export class AssistwenSpire {
     address: string,
     provider: string,
     candidateIds: readonly string[],
+    rawRemovedIds: unknown,
     reconcileLegacy: boolean,
   ): void {
-    if (accountId === 'primary' || accountId.startsWith('sample-') || candidateIds.length === 0) return;
+    if (accountId === 'primary' || accountId.startsWith('sample-')) return;
     const survivingEligible = candidateIds.filter((id) =>
       this.sql.all<{ id: number }>(
         `SELECT id FROM messages
@@ -464,9 +465,17 @@ export class AssistwenSpire {
         id,
       ).length > 0,
     );
-    if (survivingEligible.length === 0) return;
-    this.archiveRowsWhere("account_id LIKE 'sample-%'");
+    if (survivingEligible.length > 0) {
+      this.archiveRowsWhere("account_id LIKE 'sample-%'");
+    }
     if (!reconcileLegacy) return;
+    const removedToReconcile = Array.isArray(rawRemovedIds)
+      ? rawRemovedIds
+          .filter((r): r is string => typeof r === 'string' && Boolean(r.trim()) && !r.trim().startsWith('<uid-'))
+          .map((r) => r.trim())
+      : [];
+    const idsToArchive = [...survivingEligible, ...removedToReconcile];
+    if (idsToArchive.length === 0) return;
     const primaryMatches = this.sql.all<{ id: string }>(
       `SELECT id FROM accounts
        WHERE id = 'primary' AND kind = ? AND (lower(address) = 'owner@example.com' OR lower(address) = lower(?))
@@ -475,7 +484,7 @@ export class AssistwenSpire {
       address,
     );
     if (primaryMatches.length === 0) return;
-    for (const id of survivingEligible) {
+    for (const id of idsToArchive) {
       this.archiveRowsWhere('account_id = ? AND message_id = ?', 'primary', id);
     }
   }
@@ -633,6 +642,7 @@ export class AssistwenSpire {
         address,
         provider,
         msgBatch.candidateIds,
+        payload['removedMessageIds'],
         payload['reconcileLegacy'] === true,
       );
       syncedEvents = this.syncEventsBatch(accountId, payload['events'], payload['calendarSyncWindow'], provider);
@@ -782,6 +792,7 @@ export class AssistwenSpire {
       accountId,
       address,
       provider: 'microsoft',
+      reconcileLegacy: true,
       messages,
       removedMessageIds,
       events,
@@ -947,6 +958,7 @@ export class AssistwenSpire {
       accountId,
       address: fetched.address,
       provider: 'google',
+      reconcileLegacy: true,
       messages,
       events,
       contacts,
