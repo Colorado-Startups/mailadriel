@@ -493,3 +493,32 @@ export function listEligibleHandRows(
     limit,
   );
 }
+
+export interface FetchedMessageRow {
+  readonly message_id: string;
+  readonly account_id: string;
+  readonly thread_key: string;
+  readonly from_addr: string;
+  readonly subject: string;
+  readonly date: string;
+  readonly folder: string;
+  readonly is_from_owner: number;
+  readonly body_text: string | null;
+}
+
+/** Returns the highest-priority row for `messageId`, preferring active canonical accounts over archived, legacy `'primary'`, or `'sample-%'` copies. */
+export function fetchMessageById(sql: Sql, messageId: string): FetchedMessageRow | undefined {
+  return sql.all<FetchedMessageRow>(
+    `SELECT message_id, account_id, thread_key, from_addr, subject, date, folder, is_from_owner, body_text
+     FROM messages
+     WHERE message_id = ?
+     ORDER BY
+       CASE WHEN folder NOT IN ('Archive', 'Records') AND folder NOT LIKE 'Archive#%' THEN 0 ELSE 1 END ASC,
+       CASE WHEN account_id LIKE 'sample-%' THEN 2 WHEN account_id = 'primary' THEN 1 ELSE 0 END ASC,
+       is_from_owner ASC,
+       date DESC,
+       id DESC
+     LIMIT 1`,
+    messageId,
+  )[0];
+}
