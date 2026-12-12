@@ -1531,8 +1531,38 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
     accountId: 'google:owner@example.com',
     address: 'owner@example.com',
     provider: 'google',
+    reconcileLegacy: true,
     messages: [
       { messageId: '<overlap@example.com>', fromAddr: 'a@example.org', subject: 'Overlap', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+    ],
+  });
+
+  // Distinct secondary mailbox archiving a shared message must NOT hide active primary inbox mail.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<shared-sec@example.com>', fromAddr: 's@example.org', subject: 'Shared Primary Active', date: '2026-12-10T11:00:00Z', folder: 'INBOX' },
+    ],
+  });
+  await postSync({
+    accountId: 'google:secondary@example.com',
+    address: 'secondary@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<shared-sec@example.com>', fromAddr: 's@example.org', subject: 'Shared Secondary Archived', date: '2026-12-10T11:05:00Z', folder: 'Archive' },
+    ],
+  });
+
+  // Synthetic per-folder fallback IDs (<uid-N@acct>) in different folders must never collapse.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<uid-42@primary>', fromAddr: 'u1@example.org', subject: 'Inbox UID 42', date: '2026-12-10T12:00:00Z', folder: 'INBOX' },
+      { messageId: '<uid-42@primary>', fromAddr: 'u2@example.org', subject: 'Work UID 42', date: '2026-12-10T11:55:00Z', folder: 'Work' },
     ],
   });
 
@@ -1587,7 +1617,7 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
   const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
   assert.deepEqual(
     hand.map((h) => h.message_id),
-    ['<overlap@example.com>', '<unrelated@example.com>'],
+    ['<uid-42@primary>', '<uid-42@primary>', '<shared-sec@example.com>', '<overlap@example.com>', '<unrelated@example.com>'],
   );
 
   const mcpRes = await worker.fetch(
@@ -1611,6 +1641,6 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
   const mcpHand = JSON.parse(mcpData.result?.content?.[0]?.text ?? '[]') as Array<{ message_id: string }>;
   assert.deepEqual(
     mcpHand.map((h) => h.message_id),
-    ['<overlap@example.com>', '<unrelated@example.com>'],
+    ['<uid-42@primary>', '<uid-42@primary>', '<shared-sec@example.com>', '<overlap@example.com>', '<unrelated@example.com>'],
   );
 });

@@ -482,7 +482,8 @@ export function listEligibleHandRows(
            AND m2.is_from_owner = 0
            AND m2.folder NOT IN ('Archive', 'Records')
            AND m2.folder NOT LIKE 'Archive#%'
-         ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
+           AND (m.message_id NOT LIKE '<uid-%' OR (m2.account_id = m.account_id AND m2.folder = m.folder))
+         ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 WHEN m2.account_id = 'primary' THEN 1 ELSE 0 END ASC,
                   m2.date DESC,
                   m2.id DESC
          LIMIT 1

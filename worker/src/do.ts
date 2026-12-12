@@ -390,10 +390,10 @@ export class AssistwenSpire {
     );
   }
 
-  private syncMessagesBatch(accountId: string, rawMessages: unknown): number {
-    if (!Array.isArray(rawMessages)) return 0;
+  private syncMessagesBatch(accountId: string, rawMessages: unknown): { readonly count: number; readonly candidateIds: string[] } {
+    if (!Array.isArray(rawMessages)) return { count: 0, candidateIds: [] };
     let count = 0;
-    const syncedIds: string[] = [];
+    const candidateIds: string[] = [];
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== 'object') continue;
       const m = raw as Record<string, unknown>;
@@ -407,6 +407,8 @@ export class AssistwenSpire {
       const bodyText = rawBody !== null && rawBody.length > MAX_BODY_CHARS
         ? rawBody.slice(0, MAX_BODY_CHARS)
         : rawBody;
+      const folder = String(m['folder'] ?? 'INBOX');
+      const isFromOwner = m['isFromOwner'] ? 1 : 0;
       this.sql.run(
         `INSERT INTO messages (
           account_id, message_id, thread_key, from_addr, to_addrs, subject, date, folder,
@@ -422,23 +424,60 @@ export class AssistwenSpire {
         JSON.stringify(Array.isArray(m['toAddrs']) ? m['toAddrs'] : []),
         subject,
         typeof m['date'] === 'string' ? normalizeUtcIso(m['date']) : new Date().toISOString(),
-        String(m['folder'] ?? 'INBOX'),
-        m['isFromOwner'] ? 1 : 0,
+        folder,
+        isFromOwner,
         bodyText,
         JSON.stringify(Array.isArray(m['attachmentNames']) ? m['attachmentNames'] : []),
         typeof m['senderClass'] === 'string' ? m['senderClass'] : null,
       );
-      syncedIds.push(messageId);
+      if (
+        isFromOwner === 0 &&
+        folder !== 'Archive' &&
+        folder !== 'Records' &&
+        !folder.startsWith('Archive#') &&
+        !messageId.startsWith('<uid-')
+      ) {
+        candidateIds.push(messageId);
+      }
       count += 1;
     }
-    if (count > 0 && accountId !== 'primary' && !accountId.startsWith('sample-')) {
-      // Reconcile only matching message IDs from legacy 'primary' batches, and supersede active demo rows.
-      for (const id of syncedIds) {
-        this.archiveRowsWhere('account_id = ? AND message_id = ?', 'primary', id);
-      }
-      this.archiveRowsWhere("account_id LIKE 'sample-%'");
+    return { count, candidateIds };
+  }
+
+  private reconcileLegacyPrimaryAndSample(
+    accountId: string,
+    address: string,
+    provider: string,
+    candidateIds: readonly string[],
+    reconcileLegacy: boolean,
+  ): void {
+    if (accountId === 'primary' || accountId.startsWith('sample-') || candidateIds.length === 0) return;
+    const survivingEligible = candidateIds.filter((id) =>
+      this.sql.all<{ id: number }>(
+        `SELECT id FROM messages
+         WHERE account_id = ? AND message_id = ?
+           AND is_from_owner = 0
+           AND folder NOT IN ('Archive', 'Records')
+           AND folder NOT LIKE 'Archive#%'
+         LIMIT 1`,
+        accountId,
+        id,
+      ).length > 0,
+    );
+    if (survivingEligible.length === 0) return;
+    this.archiveRowsWhere("account_id LIKE 'sample-%'");
+    if (!reconcileLegacy) return;
+    const primaryMatches = this.sql.all<{ id: string }>(
+      `SELECT id FROM accounts
+       WHERE id = 'primary' AND kind = ? AND (lower(address) = 'owner@example.com' OR lower(address) = lower(?))
+       LIMIT 1`,
+      provider,
+      address,
+    );
+    if (primaryMatches.length === 0) return;
+    for (const id of survivingEligible) {
+      this.archiveRowsWhere('account_id = ? AND message_id = ?', 'primary', id);
     }
-    return count;
   }
 
   private syncRemovedMessages(accountId: string, removedIds: unknown): void {
@@ -586,8 +625,16 @@ export class AssistwenSpire {
         provider,
         new Date().toISOString(),
       );
-      syncedMessages = this.syncMessagesBatch(accountId, payload['messages']);
+      const msgBatch = this.syncMessagesBatch(accountId, payload['messages']);
+      syncedMessages = msgBatch.count;
       this.syncRemovedMessages(accountId, payload['removedMessageIds']);
+      this.reconcileLegacyPrimaryAndSample(
+        accountId,
+        address,
+        provider,
+        msgBatch.candidateIds,
+        payload['reconcileLegacy'] === true,
+      );
       syncedEvents = this.syncEventsBatch(accountId, payload['events'], payload['calendarSyncWindow'], provider);
       syncedScrolls = this.syncScrollsBatch(accountId, payload['scrolls']);
       syncedContacts = this.syncContactsBatch(provider, payload['contacts']);
