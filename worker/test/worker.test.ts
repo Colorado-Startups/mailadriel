@@ -1716,3 +1716,107 @@ test('Microsoft cron sync reconciles migrated primary copy so subsequent inbox r
   const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
   assert.deepEqual(hand, []);
 });
+
+test('MCP fetch prefers active canonical rows over archived legacy primary copies and still falls back when archived', async () => {
+  const ctx = createMemoryDurableContext();
+  const spire = new AssistwenSpire(ctx, {});
+  const env = makeEnv(spire);
+  const postSync = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify(payload);
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signLinkPayload(env.LINK_HMAC_SECRET, ts, body);
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/link/sync', {
+        method: 'POST',
+        headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': sig, 'content-type': 'application/json' },
+        body,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+  };
+  const callMcp = async (name: string, args: Record<string, unknown>) => {
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${env.MCP_BEARER_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as { result?: { content?: Array<{ text?: string }> } };
+    return JSON.parse(data.result?.content?.[0]?.text ?? 'null');
+  };
+
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      {
+        messageId: '<reconcile-fetch@example.com>',
+        fromAddr: 'vip@example.org',
+        subject: 'Fetch Preference',
+        date: '2026-12-11T12:00:00Z',
+        folder: 'INBOX',
+        bodyText: 'Old legacy body',
+      },
+    ],
+  });
+
+  await postSync({
+    accountId: 'google:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'google',
+    reconcileLegacy: true,
+    messages: [
+      {
+        messageId: '<reconcile-fetch@example.com>',
+        fromAddr: 'vip@example.org',
+        subject: 'Fetch Preference',
+        date: '2026-12-10T09:00:00Z',
+        folder: 'INBOX',
+        bodyText: 'Fresh canonical body',
+      },
+    ],
+  });
+
+  const hand = (await callMcp('list_hand', { limit: 5 })) as Array<{ message_id: string }>;
+  assert.deepEqual(
+    hand.map((h) => h.message_id),
+    ['<reconcile-fetch@example.com>'],
+  );
+
+  const fetchedActive = (await callMcp('fetch', {
+    id: 'assistwen://message/%3Creconcile-fetch%40example.com%3E',
+  })) as {
+    text: string;
+    metadata: { accountId: string; folder: string; date: string };
+  };
+  assert.equal(fetchedActive.text, 'Fresh canonical body');
+  assert.equal(fetchedActive.metadata.accountId, 'google:owner@example.com');
+  assert.equal(fetchedActive.metadata.folder, 'INBOX');
+  assert.equal(fetchedActive.metadata.date, '2026-12-10T09:00:00.000Z');
+
+  await postSync({
+    accountId: 'google:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<reconcile-fetch@example.com>'],
+  });
+
+  const fetchedArchived = (await callMcp('fetch', {
+    id: '<reconcile-fetch@example.com>',
+  })) as {
+    text: string;
+    metadata: { accountId: string; folder: string };
+  };
+  assert.equal(fetchedArchived.text, 'Fresh canonical body');
+  assert.equal(fetchedArchived.metadata.accountId, 'google:owner@example.com');
+  assert.equal(fetchedArchived.metadata.folder, 'Archive');
+});

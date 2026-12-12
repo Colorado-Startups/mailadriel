@@ -3,7 +3,7 @@
 // Strictly read + propose-only: stages plain-text proposals in approval_queue, never sends or mutates mail.
 
 import type { Sql } from '../../src/store/sql.ts';
-import { enqueueApproval, listCalendarWindow, listEligibleHandRows, threadKeyFor } from '../../src/store/messages.ts';
+import { enqueueApproval, fetchMessageById, listCalendarWindow, listEligibleHandRows, threadKeyFor } from '../../src/store/messages.ts';
 import { rankScrollCandidates, detectExternalRecipientLeak, type ScrollManifest } from '../../src/attachments/scrolls.ts';
 import { suggestThreeSlots, buildEventProposalFromThread } from '../../src/calendar/chrono.ts';
 import { rankForClarity, rankProgressFraction } from '../../src/game/assistwen-model.ts';
@@ -142,21 +142,7 @@ registerTool('fetch', {
   const messageId = rawId.startsWith('assistwen://message/')
     ? decodeURIComponent(rawId.slice('assistwen://message/'.length))
     : rawId;
-  const row = sql.all<{
-    message_id: string;
-    account_id: string;
-    thread_key: string;
-    from_addr: string;
-    subject: string;
-    date: string;
-    folder: string;
-    is_from_owner: number;
-    body_text: string | null;
-  }>(
-    `SELECT message_id, account_id, thread_key, from_addr, subject, date, folder, is_from_owner, body_text
-     FROM messages WHERE message_id = ? LIMIT 1`,
-    messageId,
-  )[0];
+  const row = fetchMessageById(sql, messageId);
   if (!row) throw new Error('Message not found');
   return {
     id: row.message_id,
