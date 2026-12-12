@@ -2,24 +2,24 @@
 
 ```mermaid
 flowchart LR
-  subgraph OSS["Colorado-Startups/assistwen (Apache-2.0)"]
-    S["src/store/ (Portable Sql + FTS5)"]
-    P["src/providers/ (Google · M365 · Apple)"]
-    C["src/calendar/ & src/attachments/"]
+  subgraph OSS["Colorado-Startups/assistwen (Apache-2.0 · $0 Linux/macOS OSS)"]
+    S["src/store/ (Schema v3 Sql + FTS5)"]
+    P["src/providers/ (Google · M365 · Apple iCloud)"]
+    C["src/calendar/ & src/attachments/ (iWork Scrolls)"]
     G["src/game/ (Mirror Spire v2)"]
-    W["worker/ ($0 DO + /mcp)"]
-    H["game/public/ (Sunlit HUD <15 KB)"]
+    W["worker/ ($0 DO + 15m Cron + /mcp)"]
+    H["game/public/ (Sunlit HUD 13,755 B)"]
   end
   subgraph PRO["Colorado-Startups/assistwen-pro (Store App)"]
-    T["Tauri 2 Mac + Windows App"]
-    Q["5-Quest Setup + Wax Seal Window"]
+    T["Tauri 2 Mac + Windows App (4-File Thin Rust)"]
+    Q["Sample Spire + 6-Quest Setup + Wax Seal"]
   end
-  OSS --> PRO
+  OSS -->|"pkg/assistwen.pin.json"| PRO
 ```
 
 | Layer | Design Rule | Verified By |
 |---|---|---|
-| **Portable SQL** | Single `Sql` seam runs on `node:sqlite` locally and Durable Object SQLite on edge | `test/store.test.ts` |
-| **Plain-Text Only** | SQLite omits HTML bodies and raw attachment bytes (`attachment_names` manifests only) | `test/privacy.test.ts` |
-| **No Silent Deletes** | Append-only `actions` audit log; zero `DELETE FROM messages` paths | `test/privacy.test.ts` |
-| **Zero Direct Send** | MCP registers read-and-propose tools only; every send waits for owner click + 10s Recall | `test/privacy.test.ts` |
+| **Portable SQL** | Single Schema v3 `Sql` seam (`contacts`, `persona_profile`, `messages` FTS5) runs on `node:sqlite` or Durable Object SQLite | `test/store.test.ts` |
+| **Plain-Text & Size Bounds** | SQLite omits HTML bodies and raw attachment bytes (`16 KB` body cap, `90d` `UPDATE` compaction) | `test/privacy.test.ts` |
+| **Zero Silent Deletes** | Append-only audit log; zero `DELETE FROM messages` paths | `test/privacy.test.ts` |
+| **Owner-Only Settings** | OAuth `ast_` tokens stay read+propose; `POST /api/{persona,contacts,sync-now,jokers,rest-day}` require static owner `MCP_BEARER_TOKEN` | `worker/test/worker.test.ts` |

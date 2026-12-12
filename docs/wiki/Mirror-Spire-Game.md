@@ -13,11 +13,11 @@ stateDiagram-v2
 
 | Rank | XP | Mirror Charm Unlocked | Business Speedup |
 |---|---|---|---|
-| `Dawnlight` | `0` | **Dawn Shield** *(20% endowed)* | Absorbs one combo break on 10s Recall |
-| `Lantern` | `300` | **VIP Beacon** | +10 Clarity and pins priority humans into Hand #1 |
-| `Silverglass` | `700` | **Chrono Glass** | Highlights top 3 focus-safe Chrono slots |
-| `Starlight` | `1,200` | **Scroll Binder** | Ranks recent Drive/OneDrive/iCloud files on `C` |
-| `Suncrest` | `1,800` | **Sweep Lantern** | +15 Clarity on verified Tier A/B Deck Culls (`F`/`U`) |
-| `Radiant Spire` | `2,400` | **Radiant Spire** | `3.0x` multiplier on clean 5-card hand |
+| `Dawnlight` | `0` | **VIP Beacon** *(20% endowed)* | Pins priority humans into Hand #1 with sender history |
+| `Lantern` | `200` | **Deep-Work Shield** | Guards focus blocks and drafts counter-slots |
+| `Sunbeam` | `500` | **Drive Compass** | Surfaces top 3 matching Drive/OneDrive/iCloud files on `F` |
+| `Prism` | `1,000` | **Prism Sieve** | Batches RFC 8058 newsletters for 1-click Deck Culls |
+| `Aurora` | `1,600` | **Buffer Rune** | Enforces 15m buffers between meetings |
+| `Radiant Spire` | `2,400` | **Sunlit Front Range Themes** | Custom themes + keyboard macro chords |
 
 - **Autonomy First**: One-click **Hide Game HUD** and WCAG **Pause motion** stay always visible, with zero punishing streak loss.
