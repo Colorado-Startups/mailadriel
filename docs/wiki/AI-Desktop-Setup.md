@@ -1,8 +1,8 @@
-# AI Desktop Setup (13+ Supported Surfaces)
+# AI Desktop Setup (13+ Supported Clients)
 
 ```mermaid
 flowchart LR
-  U["Owner"] --> OSS["OSS CLI: tools/connect-ai.ts<br/>Atomic 0600 + .bak + Symlink Refusal"]
+  U["Owner"] --> OSS["OSS CLI: assistwen-mcp / connect-ai<br/>Atomic 0600 + .bak + Symlink Refusal"]
   U --> PRO["Store App: NSSavePanel ZIP<br/>+ Remote /mcp URL + goose://"]
   OSS --> CLIENTS["13+ AI Desktop Apps"]
   PRO --> CLIENTS
@@ -11,19 +11,17 @@ flowchart LR
 | Client ID | App Name | OSS Local Config Target | Store App Mode |
 |---|---|---|---|
 | `antigravity` | **Antigravity** | `~/.gemini/config/mcp_config.json` | Remote `/mcp` URL + ZIP |
-| `gemini` | **Gemini Desktop / Enterprise** | `~/.gemini/settings.json` | Remote `/mcp` URL + ZIP |
-| `claude` | **Claude Desktop** | `claude_desktop_config.json` | Custom connector + ZIP |
-| `chatgpt` | **ChatGPT / Codex Host** | `~/.codex/config.toml` | Hosted Developer Mode `/mcp` URL + OAuth 2.1 |
-| `codex` | **Codex CLI / Desktop** | `~/.codex/config.toml` | Remote `/mcp` URL + TOML |
-| `copilot` | **Copilot & M365 Copilot** | `.vscode/mcp.json` / `~/.copilot/mcp-config.json` | ZIP + federated tenant guide |
-| `grok` | **Grok Build / Desktop** | `~/.grok/config.toml` | Remote `/mcp` URL + TOML |
-| `devin` | **Devin Desktop** | `~/.config/devin/mcp.json` | Remote `/mcp` URL + ZIP |
+| `gemini` | **Gemini CLI / Desktop** | `~/.gemini/settings.json` | Remote `/mcp` URL + ZIP |
 | `opencode` | **OpenCode Desktop** | `~/.config/opencode/opencode.json` | Remote `/mcp` URL + ZIP |
+| `devin` | **Devin Desktop** | `~/.config/devin/mcp.json` | Remote `/mcp` URL + ZIP |
 | `goose` | **Goose Desktop** | `~/.config/goose/config.yaml` | `goose://` link + ZIP |
 | `zed` | **Zed Desktop** | `~/.config/zed/settings.json` | JSONC ZIP |
-| `lmstudio` | **LM Studio** | `~/.lmstudio/mcp.json` | Remote `/mcp` URL + ZIP |
-| `anythingllm` | **AnythingLLM Desktop** | `anythingllm_mcp_servers.json` | Streamable HTTP `/mcp` + ZIP |
+| `claude` | **Claude Desktop / Cowork** | `claude_desktop_config.json` | Custom connector + ZIP |
+| `chatgpt` | **ChatGPT Desktop** | `~/.codex/config.toml` | Remote `/mcp` URL + TOML ZIP |
+| `codex` | **OpenAI Codex CLI** | `~/.codex/config.toml` | TOML ZIP |
+| `copilot` | **VS Code / M365 Copilot** | `.vscode/mcp.json` | ZIP + M365 manifest |
+| `grok` | **xAI Grok Build** | `~/.grok/config.toml` | TOML ZIP |
+| `lmstudio` | **LM Studio** | `~/.lmstudio/mcp.json` | JSON ZIP |
+| `anythingllm` | **AnythingLLM** | `anythingllm_mcp_servers.json` | JSON ZIP |
 
-- Hosted ChatGPT uses Developer Mode Connectors (paste your Remote `/mcp` URL and complete OAuth 2.1 DCR in browser); local OpenAI Codex and `chatgpt` CLI target `~/.codex/config.toml`, and `grok` targets `~/.grok/config.toml`.
-- Endpoint validation requires `https://` and blocks `.cn` sovereignty endpoints, embedded credentials, and private/loopback SSRF hosts.
-- Registry manifest lives at `server.json` (`io.github.Colorado-Startups/assistwen`) alongside unified `plugin/SKILL.md`.
+- All clients pair over HTTPS `/mcp` with OAuth 2.1 PKCE `S256` (`server.json` + `plugin/SKILL.md`). China-hosted endpoints (`.cn`) and private/loopback SSRF targets are rejected.
