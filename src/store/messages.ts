@@ -495,6 +495,7 @@ export function listEligibleHandRows(
 }
 
 export interface FetchedMessageRow {
+  readonly id: number;
   readonly message_id: string;
   readonly account_id: string;
   readonly thread_key: string;
@@ -506,17 +507,71 @@ export interface FetchedMessageRow {
   readonly body_text: string | null;
 }
 
-/** Returns the highest-priority row for `messageId`, preferring active canonical accounts over archived, legacy `'primary'`, or `'sample-%'` copies. */
-export function fetchMessageById(sql: Sql, messageId: string): FetchedMessageRow | undefined {
+export interface FetchMessageOptions {
+  readonly rowId?: number;
+  readonly accountId?: string;
+  readonly folder?: string;
+}
+
+const FETCH_MESSAGE_COLS =
+  'id, message_id, account_id, thread_key, from_addr, subject, date, folder, is_from_owner, body_text';
+const ACTIVE_FOLDER_ORDER =
+  "CASE WHEN folder NOT IN ('Archive', 'Records') AND folder NOT LIKE 'Archive#%' THEN 0 ELSE 1 END ASC";
+
+/** Returns the exact matched row when qualified by `rowId`/`accountId`, or the highest-priority canonical row for an unqualified `messageId`. */
+export function fetchMessageById(
+  sql: Sql,
+  messageId: string,
+  opts?: FetchMessageOptions,
+): FetchedMessageRow | undefined {
+  if (opts?.rowId !== undefined) {
+    return sql.all<FetchedMessageRow>(
+      `SELECT ${FETCH_MESSAGE_COLS}
+       FROM messages
+       WHERE id = ? AND message_id = ?
+       LIMIT 1`,
+      opts.rowId,
+      messageId,
+    )[0];
+  }
+  if (opts?.accountId !== undefined) {
+    if (opts.folder !== undefined) {
+      const exact = sql.all<FetchedMessageRow>(
+        `SELECT ${FETCH_MESSAGE_COLS}
+         FROM messages
+         WHERE message_id = ? AND account_id = ? AND folder = ?
+         LIMIT 1`,
+        messageId,
+        opts.accountId,
+        opts.folder,
+      )[0];
+      if (exact) return exact;
+    }
+    return sql.all<FetchedMessageRow>(
+      `SELECT ${FETCH_MESSAGE_COLS}
+       FROM messages
+       WHERE message_id = ? AND account_id = ?
+       ORDER BY
+         ${ACTIVE_FOLDER_ORDER},
+         is_from_owner ASC,
+         date DESC,
+         length(COALESCE(body_text, '')) DESC,
+         id DESC
+       LIMIT 1`,
+      messageId,
+      opts.accountId,
+    )[0];
+  }
   return sql.all<FetchedMessageRow>(
-    `SELECT message_id, account_id, thread_key, from_addr, subject, date, folder, is_from_owner, body_text
+    `SELECT ${FETCH_MESSAGE_COLS}
      FROM messages
      WHERE message_id = ?
      ORDER BY
-       CASE WHEN folder NOT IN ('Archive', 'Records') AND folder NOT LIKE 'Archive#%' THEN 0 ELSE 1 END ASC,
+       ${ACTIVE_FOLDER_ORDER},
        CASE WHEN account_id LIKE 'sample-%' THEN 2 WHEN account_id = 'primary' THEN 1 ELSE 0 END ASC,
        is_from_owner ASC,
        date DESC,
+       length(COALESCE(body_text, '')) DESC,
        id DESC
      LIMIT 1`,
     messageId,

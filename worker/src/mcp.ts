@@ -67,7 +67,61 @@ function toUtcIso(raw: string): string {
   return d.toISOString();
 }
 
+function formatMessageRef(messageId: string, rowId: number): string {
+  return `assistwen://message/${encodeURIComponent(messageId)}?row=${rowId}`;
+}
+
+function parseMessageRef(rawId: string): {
+  readonly messageId: string;
+  readonly rowId?: number;
+  readonly accountId?: string;
+  readonly folder?: string;
+} {
+  const prefix = 'assistwen://message/';
+  if (!rawId.startsWith(prefix)) {
+    return { messageId: rawId };
+  }
+  const rest = rawId.slice(prefix.length);
+  const qIdx = rest.indexOf('?');
+  const encodedId = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+  const query = qIdx >= 0 ? rest.slice(qIdx + 1) : '';
+  let messageId: string;
+  try {
+    messageId = decodeURIComponent(encodedId);
+  } catch {
+    throw new Error('Invalid message id URI');
+  }
+  if (!messageId) {
+    throw new Error('Invalid message id URI');
+  }
+  if (!query) {
+    return { messageId };
+  }
+  const params = new URLSearchParams(query);
+  const rowRaw = params.get('row');
+  let rowId: number | undefined;
+  if (rowRaw !== null) {
+    if (!/^[1-9]\d*$/.test(rowRaw)) {
+      throw new Error('Invalid row parameter');
+    }
+    const parsed = Number(rowRaw);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new Error('Invalid row parameter');
+    }
+    rowId = parsed;
+  }
+  const accountRaw = params.get('account');
+  const folderRaw = params.get('folder');
+  return {
+    messageId,
+    ...(rowId !== undefined ? { rowId } : {}),
+    ...(accountRaw ? { accountId: accountRaw } : {}),
+    ...(folderRaw ? { folder: folderRaw } : {}),
+  };
+}
+
 function searchMessagesRows(sql: Sql, query: string, limit: number): Array<{
+  readonly id: number;
   readonly message_id: string;
   readonly account_id: string;
   readonly from_addr: string;
@@ -78,7 +132,7 @@ function searchMessagesRows(sql: Sql, query: string, limit: number): Array<{
   readonly snip: string;
 }> {
   return sql.all(
-    `SELECT m.message_id, m.account_id, m.from_addr, m.subject, m.date, m.folder,
+    `SELECT m.id, m.message_id, m.account_id, m.from_addr, m.subject, m.date, m.folder,
             m.sender_class, snippet(messages_fts, 1, '[', ']', '...', 20) AS snip
      FROM messages_fts f JOIN messages m ON m.id = f.rowid
      WHERE messages_fts MATCH ?
@@ -116,15 +170,20 @@ registerTool('search', {
   if (!query) throw new Error('query is required');
   const limit = typeof args['limit'] === 'number' ? Math.min(100, Math.max(1, Math.trunc(args['limit']))) : 25;
   return {
-    results: searchMessagesRows(sql, query, limit).map((r) => ({
-      id: r.message_id,
-      title: r.subject || '(No Subject)',
-      url: `assistwen://message/${encodeURIComponent(r.message_id)}`,
-      text: r.snip,
-      fromAddr: r.from_addr,
-      date: r.date,
-      folder: r.folder,
-    })),
+    results: searchMessagesRows(sql, query, limit).map((r) => {
+      const ref = formatMessageRef(r.message_id, r.id);
+      return {
+        id: ref,
+        messageId: r.message_id,
+        title: r.subject || '(No Subject)',
+        url: ref,
+        text: r.snip,
+        fromAddr: r.from_addr,
+        date: r.date,
+        folder: r.folder,
+        accountId: r.account_id,
+      };
+    }),
   };
 });
 
@@ -139,17 +198,22 @@ registerTool('fetch', {
 }, (sql, args) => {
   const rawId = typeof args['id'] === 'string' ? args['id'].trim() : '';
   if (!rawId) throw new Error('id is required');
-  const messageId = rawId.startsWith('assistwen://message/')
-    ? decodeURIComponent(rawId.slice('assistwen://message/'.length))
-    : rawId;
-  const row = fetchMessageById(sql, messageId);
+  const ref = parseMessageRef(rawId);
+  const row = fetchMessageById(sql, ref.messageId, {
+    rowId: ref.rowId,
+    accountId: ref.accountId,
+    folder: ref.folder,
+  });
   if (!row) throw new Error('Message not found');
+  const canonicalRef = formatMessageRef(row.message_id, row.id);
   return {
-    id: row.message_id,
+    id: canonicalRef,
     title: row.subject || '(No Subject)',
     text: row.body_text ?? '',
-    url: `assistwen://message/${encodeURIComponent(row.message_id)}`,
+    url: canonicalRef,
     metadata: {
+      rowId: row.id,
+      messageId: row.message_id,
       accountId: row.account_id,
       threadKey: row.thread_key,
       fromAddr: row.from_addr,
