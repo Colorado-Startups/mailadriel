@@ -221,10 +221,33 @@ registerTool('list_hand', {
 }, (sql, args) => {
   const limit = typeof args['limit'] === 'number' ? Math.min(25, Math.max(1, Math.trunc(args['limit']))) : 5;
   return sql.all(
-    `SELECT id, message_id, thread_key, from_addr, subject, date, sender_class, substr(body_text, 1, 600) AS preview
-     FROM messages
-     WHERE is_from_owner = 0 AND folder NOT IN ('Archive', 'Records')
-     ORDER BY CASE WHEN sender_class = 'personal' THEN 0 ELSE 1 END, date DESC
+    `SELECT m.id, m.message_id, m.thread_key, m.from_addr, m.subject, m.date, m.sender_class, substr(m.body_text, 1, 600) AS preview
+     FROM messages m
+     WHERE m.is_from_owner = 0
+       AND m.folder NOT IN ('Archive', 'Records')
+       AND m.folder NOT LIKE 'Archive#%'
+       AND NOT (
+         m.account_id LIKE 'sample-%'
+         AND EXISTS (
+           SELECT 1 FROM messages live
+           WHERE live.account_id NOT LIKE 'sample-%'
+             AND live.is_from_owner = 0
+             AND live.folder NOT IN ('Archive', 'Records')
+             AND live.folder NOT LIKE 'Archive#%'
+         )
+       )
+       AND m.id = (
+         SELECT m2.id FROM messages m2
+         WHERE m2.message_id = m.message_id
+           AND m2.is_from_owner = 0
+           AND m2.folder NOT IN ('Archive', 'Records')
+           AND m2.folder NOT LIKE 'Archive#%'
+         ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
+                  m2.date DESC,
+                  m2.id DESC
+         LIMIT 1
+       )
+     ORDER BY CASE WHEN m.sender_class = 'personal' THEN 0 ELSE 1 END, m.date DESC
      LIMIT ?`,
     limit,
   );

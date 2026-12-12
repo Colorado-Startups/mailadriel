@@ -359,9 +359,33 @@ export class AssistwenSpire {
     );
   }
 
+  private archiveRowsWhere(whereSql: string, ...params: unknown[]): void {
+    this.sql.run(
+      `UPDATE messages SET folder = 'Archive'
+       WHERE ${whereSql}
+         AND folder NOT IN ('Archive', 'Records')
+         AND folder NOT LIKE 'Archive#%'
+         AND NOT EXISTS (
+           SELECT 1 FROM messages existing
+           WHERE existing.account_id = messages.account_id
+             AND existing.message_id = messages.message_id
+             AND existing.folder = 'Archive'
+         )`,
+      ...params,
+    );
+    this.sql.run(
+      `UPDATE messages SET folder = 'Archive#' || id
+       WHERE ${whereSql}
+         AND folder NOT IN ('Archive', 'Records')
+         AND folder NOT LIKE 'Archive#%'`,
+      ...params,
+    );
+  }
+
   private syncMessagesBatch(accountId: string, rawMessages: unknown): number {
     if (!Array.isArray(rawMessages)) return 0;
     let count = 0;
+    const syncedIds: string[] = [];
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== 'object') continue;
       const m = raw as Record<string, unknown>;
@@ -396,7 +420,15 @@ export class AssistwenSpire {
         JSON.stringify(Array.isArray(m['attachmentNames']) ? m['attachmentNames'] : []),
         typeof m['senderClass'] === 'string' ? m['senderClass'] : null,
       );
+      syncedIds.push(messageId);
       count += 1;
+    }
+    if (count > 0 && accountId !== 'primary' && !accountId.startsWith('sample-')) {
+      // Reconcile only matching message IDs from legacy 'primary' batches, and supersede active demo rows.
+      for (const id of syncedIds) {
+        this.archiveRowsWhere('account_id = ? AND message_id = ?', 'primary', id);
+      }
+      this.archiveRowsWhere("account_id LIKE 'sample-%'");
     }
     return count;
   }
@@ -405,11 +437,7 @@ export class AssistwenSpire {
     if (!Array.isArray(removedIds)) return;
     for (const rawId of removedIds) {
       if (typeof rawId !== 'string' || !rawId.trim()) continue;
-      this.sql.run(
-        "UPDATE messages SET folder = 'Archive' WHERE account_id = ? AND message_id = ?",
-        accountId,
-        rawId.trim(),
-      );
+      this.archiveRowsWhere('account_id = ? AND message_id = ?', accountId, rawId.trim());
     }
   }
 
@@ -1227,7 +1255,34 @@ export class AssistwenSpire {
     }
     if (u.pathname === '/api/hand') {
       const cards = this.sql.all(
-        "SELECT id, message_id, thread_key, from_addr, subject, date, sender_class, body_text FROM messages WHERE is_from_owner = 0 AND folder NOT IN ('Archive', 'Records') ORDER BY date DESC LIMIT 5",
+        `SELECT m.id, m.message_id, m.thread_key, m.from_addr, m.subject, m.date, m.sender_class, m.body_text
+         FROM messages m
+         WHERE m.is_from_owner = 0
+           AND m.folder NOT IN ('Archive', 'Records')
+           AND m.folder NOT LIKE 'Archive#%'
+           AND NOT (
+             m.account_id LIKE 'sample-%'
+             AND EXISTS (
+               SELECT 1 FROM messages live
+               WHERE live.account_id NOT LIKE 'sample-%'
+                 AND live.is_from_owner = 0
+                 AND live.folder NOT IN ('Archive', 'Records')
+                 AND live.folder NOT LIKE 'Archive#%'
+             )
+           )
+           AND m.id = (
+             SELECT m2.id FROM messages m2
+             WHERE m2.message_id = m.message_id
+               AND m2.is_from_owner = 0
+               AND m2.folder NOT IN ('Archive', 'Records')
+               AND m2.folder NOT LIKE 'Archive#%'
+             ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
+                      m2.date DESC,
+                      m2.id DESC
+             LIMIT 1
+           )
+         ORDER BY m.date DESC
+         LIMIT 5`,
       );
       return json({ hand: cards });
     }

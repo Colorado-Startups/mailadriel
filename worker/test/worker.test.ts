@@ -1487,3 +1487,95 @@ test('Edge DO drains Gmail overflow queue, recovers from expired historyId 404, 
   assert.equal(archivedRow.body_text, 'Important preserved text');
   void env;
 });
+
+test('AssistwenSpire archives sample rows idempotently across multiple cycles and reconciles legacy primary duplicates without losing unrelated rows', async () => {
+  const ctx = createMemoryDurableContext();
+  const spire = new AssistwenSpire(ctx, {});
+  const env = makeEnv(spire);
+  const ts = String(Math.floor(Date.now() / 1000));
+
+  const postSync = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify(payload);
+    const sig = await signLinkPayload(env.LINK_HMAC_SECRET, ts, body);
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/link/sync', {
+        method: 'POST',
+        headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': sig },
+        body,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()) as { ok: boolean; syncedMessages: number };
+  };
+
+  // Seed legacy 'primary' batch with one overlapping Gmail message and one unrelated message.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<overlap@example.com>', fromAddr: 'a@example.org', subject: 'Overlap', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+      { messageId: '<unrelated@example.com>', fromAddr: 'b@example.org', subject: 'Unrelated Legacy', date: '2026-12-10T09:00:00Z', folder: 'INBOX' },
+    ],
+  });
+
+  // Cycle 1: upload sample batch with current timestamp, then sync older live mail under google:<addr>.
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+  await postSync({
+    accountId: 'google:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<overlap@example.com>', fromAddr: 'a@example.org', subject: 'Overlap', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+    ],
+  });
+
+  // Cycle 2: re-upload sample batch and clean up again (must not fail on unique Archive index).
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<sample-1@example.com>'],
+  });
+
+  // Cycle 3: re-upload sample batch again alongside live mail; live hand must exclude sample and never duplicate <overlap@example.com>.
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<sample-1@example.com>'],
+  });
+
+  const handRes = await worker.fetch(
+    new Request('https://spire.example.com/api/hand', {
+      headers: { authorization: `Bearer ${env.MCP_BEARER_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(handRes.status, 200);
+  const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
+  assert.deepEqual(
+    hand.map((h) => h.message_id),
+    ['<overlap@example.com>', '<unrelated@example.com>'],
+  );
+});
