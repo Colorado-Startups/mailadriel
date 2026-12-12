@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // AssistwenSpire SQLite Durable Object with FTS5, OAuth 2.1 tokens, and WebSocket Hibernation API ($0 no-card tier).
 
-import { durableSql, type DurableStorage, type Sql } from '../../src/store/sql.ts';
+import { durableSql, type DurableStorage, type Sql, type SqlValue } from '../../src/store/sql.ts';
 import { migrateSql } from '../../src/store/schema-statements.ts';
 import {
   decideApproval,
@@ -359,7 +359,7 @@ export class AssistwenSpire {
     );
   }
 
-  private archiveRowsWhere(whereSql: string, ...params: unknown[]): void {
+  private archiveRowsWhere(whereSql: string, ...params: SqlValue[]): void {
     this.sql.run(
       `UPDATE messages SET folder = 'Archive'
        WHERE ${whereSql}
