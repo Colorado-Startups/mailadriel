@@ -596,19 +596,28 @@ test('Public OAuth 2.1 DCR -> GET/POST /authorize (HTML/302/JSON) -> /token unlo
     method: 'tools/call',
     params: { name: 'search', arguments: { query: 'budget' } },
   })).json()) as { result: { content: Array<{ text: string }> } };
-  const searchData = JSON.parse(searchRes.result.content[0]!.text) as { results: Array<{ id: string; title: string; url: string }> };
+  const searchData = JSON.parse(searchRes.result.content[0]!.text) as {
+    results: Array<{ id: string; messageId: string; title: string; url: string }>;
+  };
   assert.equal(searchData.results.length, 1);
-  assert.equal(searchData.results[0]!.id, '<m-fts-1@example.org>');
+  assert.equal(searchData.results[0]!.id, searchData.results[0]!.url);
+  assert.ok(searchData.results[0]!.id.startsWith('assistwen://message/%3Cm-fts-1%40example.org%3E?row='));
+  assert.equal(searchData.results[0]!.messageId, '<m-fts-1@example.org>');
   assert.equal(searchData.results[0]!.title, 'Re: Q4 Budget Deck');
 
   const fetchRes = (await (await callMcp({
     jsonrpc: '2.0',
     id: 102,
     method: 'tools/call',
-    params: { name: 'fetch', arguments: { id: searchData.results[0]!.url } },
+    params: { name: 'fetch', arguments: { id: searchData.results[0]!.id } },
   })).json()) as { result: { content: Array<{ text: string }> } };
-  const fetchData = JSON.parse(fetchRes.result.content[0]!.text) as { id: string; text: string };
-  assert.equal(fetchData.id, '<m-fts-1@example.org>');
+  const fetchData = JSON.parse(fetchRes.result.content[0]!.text) as {
+    id: string;
+    text: string;
+    metadata: { messageId: string };
+  };
+  assert.equal(fetchData.id, searchData.results[0]!.id);
+  assert.equal(fetchData.metadata.messageId, '<m-fts-1@example.org>');
   assert.match(fetchData.text, /Need budget confirmation/);
 
   const calOnlyConflict = (await (
@@ -1819,4 +1828,116 @@ test('MCP fetch prefers active canonical rows over archived legacy primary copie
   assert.equal(fetchedArchived.text, 'Fresh canonical body');
   assert.equal(fetchedArchived.metadata.accountId, 'google:owner@example.com');
   assert.equal(fetchedArchived.metadata.folder, 'Archive');
+});
+
+test('MCP search returns row-qualified ids so fetch preserves searched body when IMAP and Gmail copies share messageId and date', async () => {
+  const ctx = createMemoryDurableContext();
+  const spire = new AssistwenSpire(ctx, {});
+  const env = makeEnv(spire);
+  const postSync = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify(payload);
+    const ts = String(Math.floor(Date.now() / 1000));
+    const sig = await signLinkPayload(env.LINK_HMAC_SECRET, ts, body);
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/link/sync', {
+        method: 'POST',
+        headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': sig, 'content-type': 'application/json' },
+        body,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+  };
+  const callMcpRaw = async (name: string, args: Record<string, unknown>) => {
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${env.MCP_BEARER_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()) as {
+      result?: { content?: Array<{ text?: string }>; isError?: boolean };
+      error?: { message?: string };
+    };
+  };
+
+  await postSync({
+    accountId: 'imap:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'imap',
+    messages: [
+      {
+        messageId: '<inv-nimbus@example.com>',
+        fromAddr: 'billing@example.org',
+        subject: 'Invoice #9910',
+        date: '2026-12-10T10:00:00Z',
+        folder: 'INBOX',
+        bodyText: 'Invoice #9910 total 420 USD with reference Nimbus at the bottom of the full body.',
+      },
+    ],
+  });
+
+  await postSync({
+    accountId: 'google:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      {
+        messageId: '<inv-nimbus@example.com>',
+        fromAddr: 'billing@example.org',
+        subject: 'Invoice #9910',
+        date: '2026-12-10T10:00:00Z',
+        folder: 'INBOX',
+        bodyText: 'Invoice #9910 snippet SnippetTagOnly',
+      },
+    ],
+  });
+
+  const nimbusSearch = JSON.parse((await callMcpRaw('search', { query: 'Nimbus' })).result!.content![0]!.text!) as {
+    results: Array<{ id: string; accountId: string }>;
+  };
+  assert.equal(nimbusSearch.results.length, 1);
+  assert.equal(nimbusSearch.results[0]!.accountId, 'imap:owner@example.com');
+
+  const nimbusFetch = JSON.parse((await callMcpRaw('fetch', { id: nimbusSearch.results[0]!.id })).result!.content![0]!.text!) as {
+    text: string;
+    metadata: { accountId: string };
+  };
+  assert.match(nimbusFetch.text, /Nimbus/);
+  assert.equal(nimbusFetch.metadata.accountId, 'imap:owner@example.com');
+
+  const snippetSearch = JSON.parse((await callMcpRaw('search', { query: 'SnippetTagOnly' })).result!.content![0]!.text!) as {
+    results: Array<{ id: string; accountId: string }>;
+  };
+  assert.equal(snippetSearch.results.length, 1);
+  assert.equal(snippetSearch.results[0]!.accountId, 'google:owner@example.com');
+
+  const snippetFetch = JSON.parse((await callMcpRaw('fetch', { id: snippetSearch.results[0]!.id })).result!.content![0]!.text!) as {
+    text: string;
+    metadata: { accountId: string };
+  };
+  assert.match(snippetFetch.text, /SnippetTagOnly/);
+  assert.equal(snippetFetch.metadata.accountId, 'google:owner@example.com');
+
+  const unqualifiedFetch = JSON.parse((await callMcpRaw('fetch', { id: '<inv-nimbus@example.com>' })).result!.content![0]!.text!) as {
+    text: string;
+    metadata: { accountId: string };
+  };
+  assert.match(unqualifiedFetch.text, /Nimbus/);
+  assert.equal(unqualifiedFetch.metadata.accountId, 'imap:owner@example.com');
+
+  const bogusRowRes = await callMcpRaw('fetch', {
+    id: 'assistwen://message/%3Cinv-nimbus%40example.com%3E?row=999999',
+  });
+  assert.equal(bogusRowRes.result?.isError, true);
+  assert.match(
+    bogusRowRes.result?.content?.[0]?.text ?? '',
+    /Invalid tool arguments or store state/,
+  );
 });
