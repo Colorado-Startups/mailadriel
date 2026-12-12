@@ -1487,3 +1487,232 @@ test('Edge DO drains Gmail overflow queue, recovers from expired historyId 404, 
   assert.equal(archivedRow.body_text, 'Important preserved text');
   void env;
 });
+
+test('AssistwenSpire archives sample rows idempotently across multiple cycles and reconciles legacy primary duplicates without losing unrelated rows', async () => {
+  const ctx = createMemoryDurableContext();
+  const spire = new AssistwenSpire(ctx, {});
+  const env = makeEnv(spire);
+  const ts = String(Math.floor(Date.now() / 1000));
+
+  const postSync = async (payload: Record<string, unknown>) => {
+    const body = JSON.stringify(payload);
+    const sig = await signLinkPayload(env.LINK_HMAC_SECRET, ts, body);
+    const res = await worker.fetch(
+      new Request('https://spire.example.com/link/sync', {
+        method: 'POST',
+        headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': sig },
+        body,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    return (await res.json()) as { ok: boolean; syncedMessages: number };
+  };
+
+  // Seed legacy 'primary' batch with one overlapping Gmail message and one unrelated message.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<overlap@example.com>', fromAddr: 'a@example.org', subject: 'Overlap', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+      { messageId: '<unrelated@example.com>', fromAddr: 'b@example.org', subject: 'Unrelated Legacy', date: '2026-12-10T09:00:00Z', folder: 'INBOX' },
+    ],
+  });
+
+  // Cycle 1: upload sample batch with current timestamp, then sync older live mail under google:<addr>.
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+  await postSync({
+    accountId: 'google:owner@example.com',
+    address: 'owner@example.com',
+    provider: 'google',
+    reconcileLegacy: true,
+    messages: [
+      { messageId: '<overlap@example.com>', fromAddr: 'a@example.org', subject: 'Overlap', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+    ],
+  });
+
+  // Distinct secondary mailbox archiving a shared message must NOT hide active primary inbox mail.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<shared-sec@example.com>', fromAddr: 's@example.org', subject: 'Shared Primary Active', date: '2026-12-10T11:00:00Z', folder: 'INBOX' },
+    ],
+  });
+  await postSync({
+    accountId: 'google:secondary@example.com',
+    address: 'secondary@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<shared-sec@example.com>', fromAddr: 's@example.org', subject: 'Shared Secondary Archived', date: '2026-12-10T11:05:00Z', folder: 'Archive' },
+    ],
+  });
+
+  // Synthetic per-folder fallback IDs (<uid-N@acct>) in different folders must never collapse.
+  await postSync({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<uid-42@primary>', fromAddr: 'u1@example.org', subject: 'Inbox UID 42', date: '2026-12-10T12:00:00Z', folder: 'INBOX' },
+      { messageId: '<uid-42@primary>', fromAddr: 'u2@example.org', subject: 'Work UID 42', date: '2026-12-10T11:55:00Z', folder: 'Work' },
+    ],
+  });
+
+  // Cycle 2: re-upload sample batch and clean up again (must not fail on unique Archive index).
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<sample-1@example.com>'],
+  });
+
+  // Multi-folder archival on the same (account_id, message_id) must move one to 'Archive' and the rest to 'Archive#<id>'.
+  await postSync({
+    accountId: 'google:multi@example.com',
+    address: 'multi@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<dual-folder@example.com>', fromAddr: 'c@example.org', subject: 'Dual', date: '2026-12-09T10:00:00Z', folder: 'INBOX' },
+      { messageId: '<dual-folder@example.com>', fromAddr: 'c@example.org', subject: 'Dual', date: '2026-12-09T10:00:00Z', folder: 'Sent' },
+    ],
+  });
+  await postSync({
+    accountId: 'google:multi@example.com',
+    address: 'multi@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<dual-folder@example.com>'],
+  });
+
+  // Cycle 3: active (un-archived) sample-% rows stay suppressed behind live mail on both /api/hand and MCP list_hand.
+  await postSync({
+    accountId: 'sample-demo',
+    address: 'demo@example.com',
+    provider: 'google',
+    messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
+  });
+
+  const handRes = await worker.fetch(
+    new Request('https://spire.example.com/api/hand', {
+      headers: { authorization: `Bearer ${env.MCP_BEARER_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(handRes.status, 200);
+  const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
+  assert.deepEqual(
+    hand.map((h) => h.message_id),
+    ['<uid-42@primary>', '<uid-42@primary>', '<shared-sec@example.com>', '<overlap@example.com>', '<unrelated@example.com>'],
+  );
+
+  const mcpRes = await worker.fetch(
+    new Request('https://spire.example.com/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.MCP_BEARER_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_hand', arguments: { limit: 5 } },
+      }),
+    }),
+    env,
+  );
+  assert.equal(mcpRes.status, 200);
+  const mcpData = (await mcpRes.json()) as { result?: { content?: Array<{ text?: string }> } };
+  const mcpHand = JSON.parse(mcpData.result?.content?.[0]?.text ?? '[]') as Array<{ message_id: string }>;
+  assert.deepEqual(
+    mcpHand.map((h) => h.message_id),
+    ['<uid-42@primary>', '<uid-42@primary>', '<shared-sec@example.com>', '<overlap@example.com>', '<unrelated@example.com>'],
+  );
+});
+
+test('Microsoft cron sync reconciles migrated primary copy so subsequent inbox removals do not resurface legacy mail', async () => {
+  const ctx = createMemoryDurableContext();
+  let removedStep = false;
+  const msFetch = (async (input: string | URL | Request) => {
+    const u = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+    if (u.hostname === 'login.microsoftonline.com') {
+      return new Response(JSON.stringify({ access_token: 'ms-acc-mig', refresh_token: 'ms-ref-mig' }));
+    }
+    if (u.hostname === 'graph.microsoft.com' && u.pathname.endsWith('/delta')) {
+      return new Response(
+        JSON.stringify({
+          value: removedStep
+            ? [{ id: 'ms-mig-1', '@removed': { reason: 'deleted' } }]
+            : [
+                {
+                  id: 'ms-mig-1',
+                  conversationId: 'cv-mig-1',
+                  from: { emailAddress: { address: 'peer@example.org' } },
+                  subject: 'Migrated Message',
+                  bodyPreview: 'Body',
+                },
+              ],
+          '@odata.deltaLink': 'https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=step2',
+        }),
+      );
+    }
+    if (u.hostname === 'graph.microsoft.com' && u.pathname.endsWith('/calendarView')) {
+      return new Response(JSON.stringify({ value: [] }));
+    }
+    return new Response('{}', { status: 404 });
+  }) as typeof fetch;
+
+  const spire = new AssistwenSpire(ctx, { MICROSOFT_REFRESH_TOKEN: 'ms-ref-mig' }, undefined, msFetch);
+  const env = makeEnv(spire);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const legacyPayload = JSON.stringify({
+    accountId: 'primary',
+    address: 'owner@example.com',
+    provider: 'microsoft',
+    messages: [
+      { messageId: 'ms-mig-1', fromAddr: 'peer@example.org', subject: 'Migrated Message', date: '2026-12-10T10:00:00Z', folder: 'INBOX' },
+    ],
+  });
+  await worker.fetch(
+    new Request('https://spire.example.com/link/sync', {
+      method: 'POST',
+      headers: { 'x-assistwen-ts': ts, 'x-assistwen-sig': await signLinkPayload(env.LINK_HMAC_SECRET, ts, legacyPayload) },
+      body: legacyPayload,
+    }),
+    env,
+  );
+
+  spire.sql.run(
+    'INSERT INTO meta (key, value) VALUES (?, ?)',
+    'provider_sync_config',
+    JSON.stringify({ provider: 'microsoft', accountId: 'ms-1', address: 'owner@example.com', clientId: 'ms-cid', maxMessages: 5 }),
+  );
+  // Step 1: cron sync under new accountId ms-1 while ms-mig-1 is active -> reconciles legacy 'primary' copy.
+  await spire.fetch(new Request('https://spire.internal/internal/cron-sync', { method: 'POST' }));
+  // Step 2: Microsoft inbox delta removes ms-mig-1 -> neither ms-1 nor 'primary' resurfaces in hand.
+  removedStep = true;
+  await spire.fetch(new Request('https://spire.internal/internal/cron-sync', { method: 'POST' }));
+
+  const handRes = await worker.fetch(
+    new Request('https://spire.example.com/api/hand', { headers: { authorization: `Bearer ${env.MCP_BEARER_TOKEN}` } }),
+    env,
+  );
+  assert.equal(handRes.status, 200);
+  const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
+  assert.deepEqual(hand, []);
+});

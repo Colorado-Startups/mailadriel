@@ -3,7 +3,7 @@
 // Strictly read + propose-only: stages plain-text proposals in approval_queue, never sends or mutates mail.
 
 import type { Sql } from '../../src/store/sql.ts';
-import { enqueueApproval, listCalendarWindow, threadKeyFor } from '../../src/store/messages.ts';
+import { enqueueApproval, listCalendarWindow, listEligibleHandRows, threadKeyFor } from '../../src/store/messages.ts';
 import { rankScrollCandidates, detectExternalRecipientLeak, type ScrollManifest } from '../../src/attachments/scrolls.ts';
 import { suggestThreeSlots, buildEventProposalFromThread } from '../../src/calendar/chrono.ts';
 import { rankForClarity, rankProgressFraction } from '../../src/game/assistwen-model.ts';
@@ -220,14 +220,7 @@ registerTool('list_hand', {
   annotations: READ_ONLY_ANNOTATIONS,
 }, (sql, args) => {
   const limit = typeof args['limit'] === 'number' ? Math.min(25, Math.max(1, Math.trunc(args['limit']))) : 5;
-  return sql.all(
-    `SELECT id, message_id, thread_key, from_addr, subject, date, sender_class, substr(body_text, 1, 600) AS preview
-     FROM messages
-     WHERE is_from_owner = 0 AND folder NOT IN ('Archive', 'Records')
-     ORDER BY CASE WHEN sender_class = 'personal' THEN 0 ELSE 1 END, date DESC
-     LIMIT ?`,
-    limit,
-  );
+  return listEligibleHandRows(sql, { limit, includePreview: true, personalFirst: true });
 });
 
 registerTool('propose_reply', {

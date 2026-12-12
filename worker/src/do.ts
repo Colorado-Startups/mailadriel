@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // AssistwenSpire SQLite Durable Object with FTS5, OAuth 2.1 tokens, and WebSocket Hibernation API ($0 no-card tier).
 
-import { durableSql, type DurableStorage, type Sql } from '../../src/store/sql.ts';
+import { durableSql, type DurableStorage, type Sql, type SqlValue } from '../../src/store/sql.ts';
 import { migrateSql } from '../../src/store/schema-statements.ts';
 import {
   decideApproval,
   enqueueApproval,
   getPersonaProfile,
+  listEligibleHandRows,
   listVipContacts,
   threadKeyFor,
   upsertCalendarEvent,
@@ -359,9 +360,40 @@ export class AssistwenSpire {
     );
   }
 
-  private syncMessagesBatch(accountId: string, rawMessages: unknown): number {
-    if (!Array.isArray(rawMessages)) return 0;
+  private archiveRowsWhere(whereSql: string, ...params: SqlValue[]): void {
+    this.sql.run(
+      `UPDATE messages SET folder = 'Archive'
+       WHERE ${whereSql}
+         AND folder NOT IN ('Archive', 'Records')
+         AND folder NOT LIKE 'Archive#%'
+         AND NOT EXISTS (
+           SELECT 1 FROM messages existing
+           WHERE existing.account_id = messages.account_id
+             AND existing.message_id = messages.message_id
+             AND existing.folder = 'Archive'
+         )
+         AND id = (
+           SELECT MIN(pick.id) FROM messages pick
+           WHERE pick.account_id = messages.account_id
+             AND pick.message_id = messages.message_id
+             AND pick.folder NOT IN ('Archive', 'Records')
+             AND pick.folder NOT LIKE 'Archive#%'
+         )`,
+      ...params,
+    );
+    this.sql.run(
+      `UPDATE messages SET folder = 'Archive#' || id
+       WHERE ${whereSql}
+         AND folder NOT IN ('Archive', 'Records')
+         AND folder NOT LIKE 'Archive#%'`,
+      ...params,
+    );
+  }
+
+  private syncMessagesBatch(accountId: string, rawMessages: unknown): { readonly count: number; readonly candidateIds: string[] } {
+    if (!Array.isArray(rawMessages)) return { count: 0, candidateIds: [] };
     let count = 0;
+    const candidateIds: string[] = [];
     for (const raw of rawMessages) {
       if (!raw || typeof raw !== 'object') continue;
       const m = raw as Record<string, unknown>;
@@ -375,6 +407,8 @@ export class AssistwenSpire {
       const bodyText = rawBody !== null && rawBody.length > MAX_BODY_CHARS
         ? rawBody.slice(0, MAX_BODY_CHARS)
         : rawBody;
+      const folder = String(m['folder'] ?? 'INBOX');
+      const isFromOwner = m['isFromOwner'] ? 1 : 0;
       this.sql.run(
         `INSERT INTO messages (
           account_id, message_id, thread_key, from_addr, to_addrs, subject, date, folder,
@@ -390,26 +424,76 @@ export class AssistwenSpire {
         JSON.stringify(Array.isArray(m['toAddrs']) ? m['toAddrs'] : []),
         subject,
         typeof m['date'] === 'string' ? normalizeUtcIso(m['date']) : new Date().toISOString(),
-        String(m['folder'] ?? 'INBOX'),
-        m['isFromOwner'] ? 1 : 0,
+        folder,
+        isFromOwner,
         bodyText,
         JSON.stringify(Array.isArray(m['attachmentNames']) ? m['attachmentNames'] : []),
         typeof m['senderClass'] === 'string' ? m['senderClass'] : null,
       );
+      if (
+        isFromOwner === 0 &&
+        folder !== 'Archive' &&
+        folder !== 'Records' &&
+        !folder.startsWith('Archive#') &&
+        !messageId.startsWith('<uid-')
+      ) {
+        candidateIds.push(messageId);
+      }
       count += 1;
     }
-    return count;
+    return { count, candidateIds };
+  }
+
+  private reconcileLegacyPrimaryAndSample(
+    accountId: string,
+    address: string,
+    provider: string,
+    candidateIds: readonly string[],
+    rawRemovedIds: unknown,
+    reconcileLegacy: boolean,
+  ): void {
+    if (accountId === 'primary' || accountId.startsWith('sample-')) return;
+    const survivingEligible = candidateIds.filter((id) =>
+      this.sql.all<{ id: number }>(
+        `SELECT id FROM messages
+         WHERE account_id = ? AND message_id = ?
+           AND is_from_owner = 0
+           AND folder NOT IN ('Archive', 'Records')
+           AND folder NOT LIKE 'Archive#%'
+         LIMIT 1`,
+        accountId,
+        id,
+      ).length > 0,
+    );
+    if (survivingEligible.length > 0) {
+      this.archiveRowsWhere("account_id LIKE 'sample-%'");
+    }
+    if (!reconcileLegacy) return;
+    const removedToReconcile = Array.isArray(rawRemovedIds)
+      ? rawRemovedIds
+          .filter((r): r is string => typeof r === 'string' && Boolean(r.trim()) && !r.trim().startsWith('<uid-'))
+          .map((r) => r.trim())
+      : [];
+    const idsToArchive = [...survivingEligible, ...removedToReconcile];
+    if (idsToArchive.length === 0) return;
+    const primaryMatches = this.sql.all<{ id: string }>(
+      `SELECT id FROM accounts
+       WHERE id = 'primary' AND kind = ? AND (lower(address) = 'owner@example.com' OR lower(address) = lower(?))
+       LIMIT 1`,
+      provider,
+      address,
+    );
+    if (primaryMatches.length === 0) return;
+    for (const id of idsToArchive) {
+      this.archiveRowsWhere('account_id = ? AND message_id = ?', 'primary', id);
+    }
   }
 
   private syncRemovedMessages(accountId: string, removedIds: unknown): void {
     if (!Array.isArray(removedIds)) return;
     for (const rawId of removedIds) {
       if (typeof rawId !== 'string' || !rawId.trim()) continue;
-      this.sql.run(
-        "UPDATE messages SET folder = 'Archive' WHERE account_id = ? AND message_id = ?",
-        accountId,
-        rawId.trim(),
-      );
+      this.archiveRowsWhere('account_id = ? AND message_id = ?', accountId, rawId.trim());
     }
   }
 
@@ -550,8 +634,17 @@ export class AssistwenSpire {
         provider,
         new Date().toISOString(),
       );
-      syncedMessages = this.syncMessagesBatch(accountId, payload['messages']);
+      const msgBatch = this.syncMessagesBatch(accountId, payload['messages']);
+      syncedMessages = msgBatch.count;
       this.syncRemovedMessages(accountId, payload['removedMessageIds']);
+      this.reconcileLegacyPrimaryAndSample(
+        accountId,
+        address,
+        provider,
+        msgBatch.candidateIds,
+        payload['removedMessageIds'],
+        payload['reconcileLegacy'] === true,
+      );
       syncedEvents = this.syncEventsBatch(accountId, payload['events'], payload['calendarSyncWindow'], provider);
       syncedScrolls = this.syncScrollsBatch(accountId, payload['scrolls']);
       syncedContacts = this.syncContactsBatch(provider, payload['contacts']);
@@ -699,6 +792,7 @@ export class AssistwenSpire {
       accountId,
       address,
       provider: 'microsoft',
+      reconcileLegacy: true,
       messages,
       removedMessageIds,
       events,
@@ -864,6 +958,7 @@ export class AssistwenSpire {
       accountId,
       address: fetched.address,
       provider: 'google',
+      reconcileLegacy: true,
       messages,
       events,
       contacts,
@@ -1226,10 +1321,7 @@ export class AssistwenSpire {
       return json(prof ?? {});
     }
     if (u.pathname === '/api/hand') {
-      const cards = this.sql.all(
-        "SELECT id, message_id, thread_key, from_addr, subject, date, sender_class, body_text FROM messages WHERE is_from_owner = 0 AND folder NOT IN ('Archive', 'Records') ORDER BY date DESC LIMIT 5",
-      );
-      return json({ hand: cards });
+      return json({ hand: listEligibleHandRows(this.sql, { limit: 5 }) });
     }
     if (u.pathname === '/api/calendar') {
       const events = this.sql.all<{
