@@ -7,6 +7,7 @@ import {
   decideApproval,
   enqueueApproval,
   getPersonaProfile,
+  listEligibleHandRows,
   listVipContacts,
   threadKeyFor,
   upsertCalendarEvent,
@@ -370,6 +371,13 @@ export class AssistwenSpire {
            WHERE existing.account_id = messages.account_id
              AND existing.message_id = messages.message_id
              AND existing.folder = 'Archive'
+         )
+         AND id = (
+           SELECT MIN(pick.id) FROM messages pick
+           WHERE pick.account_id = messages.account_id
+             AND pick.message_id = messages.message_id
+             AND pick.folder NOT IN ('Archive', 'Records')
+             AND pick.folder NOT LIKE 'Archive#%'
          )`,
       ...params,
     );
@@ -1254,37 +1262,7 @@ export class AssistwenSpire {
       return json(prof ?? {});
     }
     if (u.pathname === '/api/hand') {
-      const cards = this.sql.all(
-        `SELECT m.id, m.message_id, m.thread_key, m.from_addr, m.subject, m.date, m.sender_class, m.body_text
-         FROM messages m
-         WHERE m.is_from_owner = 0
-           AND m.folder NOT IN ('Archive', 'Records')
-           AND m.folder NOT LIKE 'Archive#%'
-           AND NOT (
-             m.account_id LIKE 'sample-%'
-             AND EXISTS (
-               SELECT 1 FROM messages live
-               WHERE live.account_id NOT LIKE 'sample-%'
-                 AND live.is_from_owner = 0
-                 AND live.folder NOT IN ('Archive', 'Records')
-                 AND live.folder NOT LIKE 'Archive#%'
-             )
-           )
-           AND m.id = (
-             SELECT m2.id FROM messages m2
-             WHERE m2.message_id = m.message_id
-               AND m2.is_from_owner = 0
-               AND m2.folder NOT IN ('Archive', 'Records')
-               AND m2.folder NOT LIKE 'Archive#%'
-             ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
-                      m2.date DESC,
-                      m2.id DESC
-             LIMIT 1
-           )
-         ORDER BY m.date DESC
-         LIMIT 5`,
-      );
-      return json({ hand: cards });
+      return json({ hand: listEligibleHandRows(this.sql, { limit: 5 }) });
     }
     if (u.pathname === '/api/calendar') {
       const events = this.sql.all<{

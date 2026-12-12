@@ -3,7 +3,7 @@
 // Strictly read + propose-only: stages plain-text proposals in approval_queue, never sends or mutates mail.
 
 import type { Sql } from '../../src/store/sql.ts';
-import { enqueueApproval, listCalendarWindow, threadKeyFor } from '../../src/store/messages.ts';
+import { enqueueApproval, listCalendarWindow, listEligibleHandRows, threadKeyFor } from '../../src/store/messages.ts';
 import { rankScrollCandidates, detectExternalRecipientLeak, type ScrollManifest } from '../../src/attachments/scrolls.ts';
 import { suggestThreeSlots, buildEventProposalFromThread } from '../../src/calendar/chrono.ts';
 import { rankForClarity, rankProgressFraction } from '../../src/game/assistwen-model.ts';
@@ -220,37 +220,7 @@ registerTool('list_hand', {
   annotations: READ_ONLY_ANNOTATIONS,
 }, (sql, args) => {
   const limit = typeof args['limit'] === 'number' ? Math.min(25, Math.max(1, Math.trunc(args['limit']))) : 5;
-  return sql.all(
-    `SELECT m.id, m.message_id, m.thread_key, m.from_addr, m.subject, m.date, m.sender_class, substr(m.body_text, 1, 600) AS preview
-     FROM messages m
-     WHERE m.is_from_owner = 0
-       AND m.folder NOT IN ('Archive', 'Records')
-       AND m.folder NOT LIKE 'Archive#%'
-       AND NOT (
-         m.account_id LIKE 'sample-%'
-         AND EXISTS (
-           SELECT 1 FROM messages live
-           WHERE live.account_id NOT LIKE 'sample-%'
-             AND live.is_from_owner = 0
-             AND live.folder NOT IN ('Archive', 'Records')
-             AND live.folder NOT LIKE 'Archive#%'
-         )
-       )
-       AND m.id = (
-         SELECT m2.id FROM messages m2
-         WHERE m2.message_id = m.message_id
-           AND m2.is_from_owner = 0
-           AND m2.folder NOT IN ('Archive', 'Records')
-           AND m2.folder NOT LIKE 'Archive#%'
-         ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
-                  m2.date DESC,
-                  m2.id DESC
-         LIMIT 1
-       )
-     ORDER BY CASE WHEN m.sender_class = 'personal' THEN 0 ELSE 1 END, m.date DESC
-     LIMIT ?`,
-    limit,
-  );
+  return listEligibleHandRows(sql, { limit, includePreview: true, personalFirst: true });
 });
 
 registerTool('propose_reply', {

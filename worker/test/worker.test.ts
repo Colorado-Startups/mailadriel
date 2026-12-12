@@ -1551,19 +1551,30 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
     removedMessageIds: ['<sample-1@example.com>'],
   });
 
-  // Cycle 3: re-upload sample batch again alongside live mail; live hand must exclude sample and never duplicate <overlap@example.com>.
+  // Multi-folder archival on the same (account_id, message_id) must move one to 'Archive' and the rest to 'Archive#<id>'.
+  await postSync({
+    accountId: 'google:multi@example.com',
+    address: 'multi@example.com',
+    provider: 'google',
+    messages: [
+      { messageId: '<dual-folder@example.com>', fromAddr: 'c@example.org', subject: 'Dual', date: '2026-12-09T10:00:00Z', folder: 'INBOX' },
+      { messageId: '<dual-folder@example.com>', fromAddr: 'c@example.org', subject: 'Dual', date: '2026-12-09T10:00:00Z', folder: 'Sent' },
+    ],
+  });
+  await postSync({
+    accountId: 'google:multi@example.com',
+    address: 'multi@example.com',
+    provider: 'google',
+    messages: [],
+    removedMessageIds: ['<dual-folder@example.com>'],
+  });
+
+  // Cycle 3: active (un-archived) sample-% rows stay suppressed behind live mail on both /api/hand and MCP list_hand.
   await postSync({
     accountId: 'sample-demo',
     address: 'demo@example.com',
     provider: 'google',
     messages: [{ messageId: '<sample-1@example.com>', fromAddr: 'demo@example.org', subject: 'Sample 1', folder: 'INBOX' }],
-  });
-  await postSync({
-    accountId: 'sample-demo',
-    address: 'demo@example.com',
-    provider: 'google',
-    messages: [],
-    removedMessageIds: ['<sample-1@example.com>'],
   });
 
   const handRes = await worker.fetch(
@@ -1576,6 +1587,30 @@ test('AssistwenSpire archives sample rows idempotently across multiple cycles an
   const { hand } = (await handRes.json()) as { hand: Array<{ message_id: string }> };
   assert.deepEqual(
     hand.map((h) => h.message_id),
+    ['<overlap@example.com>', '<unrelated@example.com>'],
+  );
+
+  const mcpRes = await worker.fetch(
+    new Request('https://spire.example.com/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${env.MCP_BEARER_TOKEN}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'tools/call',
+        params: { name: 'list_hand', arguments: { limit: 5 } },
+      }),
+    }),
+    env,
+  );
+  assert.equal(mcpRes.status, 200);
+  const mcpData = (await mcpRes.json()) as { result?: { content?: Array<{ text?: string }> } };
+  const mcpHand = JSON.parse(mcpData.result?.content?.[0]?.text ?? '[]') as Array<{ message_id: string }>;
+  assert.deepEqual(
+    mcpHand.map((h) => h.message_id),
     ['<overlap@example.com>', '<unrelated@example.com>'],
   );
 });

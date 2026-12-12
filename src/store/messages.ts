@@ -449,3 +449,46 @@ export function upsertPersonaProfile(sql: Sql, profile: PersonaProfileInput): vo
     );
   });
 }
+
+/** Returns active non-owner inbox cards deduplicated by `message_id`, suppressing `sample-%` while live mail exists. */
+export function listEligibleHandRows(
+  sql: Sql,
+  opts: { limit?: number; includePreview?: boolean; personalFirst?: boolean } = {},
+): Record<string, string | number | null>[] {
+  const limit = Math.max(1, Math.min(25, Math.trunc(opts.limit ?? 5)));
+  const bodyCol = opts.includePreview ? 'substr(m.body_text, 1, 600) AS preview' : 'm.body_text';
+  const orderCol = opts.personalFirst
+    ? "CASE WHEN m.sender_class = 'personal' THEN 0 ELSE 1 END, m.date DESC"
+    : 'm.date DESC';
+  return sql.all(
+    `SELECT m.id, m.message_id, m.thread_key, m.from_addr, m.subject, m.date, m.sender_class, ${bodyCol}
+     FROM messages m
+     WHERE m.is_from_owner = 0
+       AND m.folder NOT IN ('Archive', 'Records')
+       AND m.folder NOT LIKE 'Archive#%'
+       AND NOT (
+         m.account_id LIKE 'sample-%'
+         AND EXISTS (
+           SELECT 1 FROM messages live
+           WHERE live.account_id NOT LIKE 'sample-%'
+             AND live.is_from_owner = 0
+             AND live.folder NOT IN ('Archive', 'Records')
+             AND live.folder NOT LIKE 'Archive#%'
+         )
+       )
+       AND m.id = (
+         SELECT m2.id FROM messages m2
+         WHERE m2.message_id = m.message_id
+           AND m2.is_from_owner = 0
+           AND m2.folder NOT IN ('Archive', 'Records')
+           AND m2.folder NOT LIKE 'Archive#%'
+         ORDER BY CASE WHEN m2.account_id LIKE 'sample-%' THEN 1 ELSE 0 END ASC,
+                  m2.date DESC,
+                  m2.id DESC
+         LIMIT 1
+       )
+     ORDER BY ${orderCol}
+     LIMIT ?`,
+    limit,
+  );
+}
